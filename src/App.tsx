@@ -91,13 +91,17 @@ const PROMO_TRIGGERS = [
 ];
 
 const DEBIT_ACTION_VERBS = [
-  'debited', 'spent', 'paid to', 'paid at', 'withdrawn', 'transfer to', 'transferred to',
-  'vpa debited', 'sent to', 'purchased', 'payment of', 'purchase of'
+  'debited', 'auto-debited', 'spent', 'paid to', 'paid at', 'paid rs', 'paid ₹', 'paid inr',
+  'you paid', 'amount paid', 'successfully paid', 'payment successful', 'payment completed',
+  'money sent', 'sent rs', 'sent ₹', 'sent inr', 'sent to', 'withdrawn', 'transfer to',
+  'transferred to', 'vpa debited', 'purchased', 'payment of', 'purchase of', 'charged',
+  'has been used for', 'transaction of', 'order confirmed'
 ];
 
 const CREDIT_ACTION_VERBS = [
-  'credited', 'credited to', 'deposited', 'received from', 'salary', 'refund of',
-  'cashback credited', 'reversal of'
+  'credited', 'credited to', 'credited with', 'deposited', 'deposited in',
+  'received from', 'received a payment', 'received rs', 'received ₹', 'money received',
+  'salary', 'refund of', 'refund processed', 'cashback credited', 'cashback received', 'reversal of'
 ];
 
 function validateSmsMessage(text: string, config: SmsFilterSettings): ValidationResult {
@@ -197,8 +201,8 @@ function validateSmsMessage(text: string, config: SmsFilterSettings): Validation
   }
 
   // 7. Account / Card / UPI Anchor
-  const accountMatch = text.match(/(?:A\/c|Acct|Account|Card)\s*(?:no\.?)?\s*([xX*]*\d{3,4})/i);
-  const upiRefMatch = text.match(/(?:UPI\s*Ref|Ref|Txn\s*Id)(?:\s*no\.?)?\s*:?\s*([A-Za-z0-9]{6,16})/i);
+  const accountMatch = text.match(/(?:A\/c|Acct|Account|Card)\s*(?:no\.?|ending\s*(?:with|in)?)?\s*([xX*]*\d{3,4})/i);
+  const upiRefMatch = text.match(/(?:UPI\s*Ref|Ref|UTR|Txn\s*Id|Transaction\s*Id)(?:\s*no\.?)?\s*:?\s*([A-Za-z0-9]{6,18})/i);
   const account = accountMatch ? `A/c XX${accountMatch[1].replace(/^[xX*]+/, '')}` : undefined;
   const referenceId = upiRefMatch ? upiRefMatch[1] : undefined;
 
@@ -213,9 +217,26 @@ function validateSmsMessage(text: string, config: SmsFilterSettings): Validation
   // 8. Classify Debit vs Credit
   const type: 'DEBIT' | 'CREDIT' = hasCredit && !hasDebit ? 'CREDIT' : 'DEBIT';
 
+  // Detect Amazon Pay UPI payments so small UPI transfers aren't misclassified as Amazon Shopping
+  const isAmazonPayUpi =
+    lower.includes('amazon pay') ||
+    lower.includes('amazonpay') ||
+    lower.includes('amzn pay') ||
+    lower.includes('@apl') ||
+    (lower.includes('amazon') && (lower.includes('upi') || lower.includes('vpa') || lower.includes('paid to')));
+
   // Vendor extraction
   let vendor = type === 'CREDIT' ? 'Bank Deposit' : 'Bank Merchant';
-  if (lower.includes('swiggy')) vendor = 'Swiggy';
+  if (isAmazonPayUpi) {
+    const recipientMatch = text.match(
+      /(?:paid to|sent to|transferred to|transfer to|merchant\s*:|payee\s*:|to)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:via|using|on|ref|utr|upi|avl|bal|from|dated|amazon|\.|\,|$))/i
+    );
+    if (recipientMatch && recipientMatch[1].trim().length > 1 && !recipientMatch[1].toLowerCase().includes('amazon pay')) {
+      vendor = recipientMatch[1].trim();
+    } else {
+      vendor = 'Amazon Pay UPI';
+    }
+  } else if (lower.includes('swiggy')) vendor = 'Swiggy';
   else if (lower.includes('zomato')) vendor = 'Zomato';
   else if (lower.includes('blinkit')) vendor = 'Blinkit';
   else if (lower.includes('zepto')) vendor = 'Zepto';
@@ -231,24 +252,25 @@ function validateSmsMessage(text: string, config: SmsFilterSettings): Validation
   else if (lower.includes('salary') || lower.includes('payroll')) vendor = 'TechCorp (Salary)';
   else {
     const toMatch = text.match(
-      /(?:paid to|transfer to|transferred to|sent to|at|vdr|towards)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|card|dated|\.|\,|$))/i
+      /(?:paid to|transfer to|transferred to|sent to|merchant\s*:|payee\s*:|at|vdr|towards)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:via|on|ref|utr|upi|avl|bal|using|card|dated|\.|\,|$))/i
     );
     if (toMatch && toMatch[1].trim().length > 1) {
       vendor = toMatch[1].trim();
     }
   }
 
-  // Category determination
+  // Category determination (strip "amazon pay" mentions when checking shopping keywords so small UPI spends aren't forced into Shopping)
   let category = 'Other';
-  const vLower = (vendor + ' ' + text).toLowerCase();
+  const textWithoutAmazonPay = text.replace(/amazon\s*pay|amazonpay|amzn\s*pay/gi, '');
+  const vLower = (vendor + ' ' + textWithoutAmazonPay).toLowerCase();
 
-  const FOOD_KEYWORDS = ['swiggy', 'zomato', 'mcdonald', 'starbucks', 'domino', 'pizza', 'kfc', 'burger', 'cafe', 'restaurant', 'food', 'dining', 'eatery', 'bakery', 'tea', 'coffee'];
-  const GROCERY_KEYWORDS = ['grocery', 'groceries', 'blinkit', 'zepto', 'instamart', 'bigbasket', 'dmart', 'supermarket', 'mart', 'kirana', 'provisions', 'vegetables', 'fruits', 'milk'];
+  const FOOD_KEYWORDS = ['swiggy', 'zomato', 'mcdonald', 'starbucks', 'domino', 'pizza', 'kfc', 'burger', 'cafe', 'chai', 'restaurant', 'food', 'dining', 'eatery', 'bakery', 'tea', 'coffee', 'snacks', 'juice'];
+  const GROCERY_KEYWORDS = ['grocery', 'groceries', 'blinkit', 'zepto', 'instamart', 'bigbasket', 'dmart', 'supermarket', 'mart', 'kirana', 'provisions', 'vegetables', 'fruits', 'milk', 'dairy'];
   const SHOPPING_KEYWORDS = ['amazon', 'flipkart', 'myntra', 'ajio', 'meesho', 'nykaa', 'zara', 'h&m', 'retail', 'clothing', 'shopping', 'store'];
-  const TRANSPORT_KEYWORDS = ['uber', 'ola', 'rapido', 'metro', 'fuel', 'petrol', 'diesel', 'shell', 'hpcl', 'iocl', 'bpcl', 'toll', 'fastag', 'parking'];
+  const TRANSPORT_KEYWORDS = ['uber', 'ola', 'rapido', 'auto', 'metro', 'fuel', 'petrol', 'diesel', 'shell', 'hpcl', 'iocl', 'bpcl', 'toll', 'fastag', 'parking'];
   const BILLS_KEYWORDS = ['bescom', 'electricity', 'water', 'gas', 'bill', 'recharge', 'airtel', 'jio', 'vi', 'wifi', 'broadband', 'dth'];
   const ENTERTAINMENT_KEYWORDS = ['netflix', 'spotify', 'hotstar', 'prime video', 'cinema', 'movie', 'pvr', 'inox', 'bookmyshow'];
-  const HEALTH_KEYWORDS = ['pharmacy', 'apollo', 'medplus', '1mg', 'pharmeasy', 'hospital', 'clinic', 'doctor', 'lab'];
+  const HEALTH_KEYWORDS = ['pharmacy', 'medical', 'apollo', 'medplus', '1mg', 'pharmeasy', 'hospital', 'clinic', 'doctor', 'lab'];
 
   if (type === 'CREDIT') {
     category = 'Salary & Income';
@@ -256,7 +278,7 @@ function validateSmsMessage(text: string, config: SmsFilterSettings): Validation
     category = 'Food & Dining';
   } else if (GROCERY_KEYWORDS.some((k) => vLower.includes(k))) {
     category = 'Groceries';
-  } else if (SHOPPING_KEYWORDS.some((k) => vLower.includes(k))) {
+  } else if (!isAmazonPayUpi && SHOPPING_KEYWORDS.some((k) => vLower.includes(k))) {
     category = 'Shopping';
   } else if (TRANSPORT_KEYWORDS.some((k) => vLower.includes(k))) {
     category = 'Transport';
@@ -272,14 +294,14 @@ function validateSmsMessage(text: string, config: SmsFilterSettings): Validation
 
   return {
     isValid: true,
-    reason: `Confirmed ${type} transaction of ₹${amt.toFixed(2)} for ${vendor}.`,
+    reason: `Confirmed ${type} transaction of ₹${amt.toFixed(2)} for ${vendor}${isAmazonPayUpi ? ' (Amazon Pay UPI)' : ''}.`,
     amount: amt,
     type,
     vendor,
     category,
-    account,
+    account: account || (isAmazonPayUpi ? 'Amazon Pay UPI' : undefined),
     referenceId,
-    matchedRule: 'Strict Banking Action Verified',
+    matchedRule: isAmazonPayUpi ? 'Amazon Pay UPI Verified' : 'Strict Banking Action Verified',
   };
 }
 
@@ -290,7 +312,7 @@ interface Transaction {
   vendor: string;
   comment?: string;
   category: string;
-  paymentMode: 'SMS' | 'CASH' | 'CARD' | 'UPI';
+  paymentMode: 'SMS' | 'EMAIL' | 'NOTIFICATION' | 'CASH' | 'CARD' | 'UPI';
   accountDetails?: string;
   referenceId?: string;
   rawSms?: string;
@@ -319,10 +341,14 @@ export function getTransactionChannel(txn: Transaction): TransactionChannel {
 
   const text = `${txn.vendor} ${txn.comment || ''} ${txn.accountDetails || ''} ${txn.rawSms || ''}`.toLowerCase();
 
-  // Explicit UPI checks
+  // Explicit UPI checks (including Amazon Pay UPI & @apl handles BEFORE Amazon e-commerce)
   if (
     txn.paymentMode === 'UPI' ||
     txn.referenceId?.toLowerCase().includes('upi') ||
+    text.includes('amazon pay') ||
+    text.includes('amazonpay') ||
+    text.includes('amzn pay') ||
+    text.includes('@apl') ||
     text.includes('upi') ||
     text.includes('vpa') ||
     text.includes('gpay') ||
@@ -522,8 +548,23 @@ export default function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [showAddDialog, setShowAddDialog] = useState(false);
   const [showPasteSmsDialog, setShowPasteSmsDialog] = useState(false);
+  const [showPasteEmailDialog, setShowPasteEmailDialog] = useState(false);
+  const [pasteEmailText, setPasteEmailText] = useState('');
   const [transactionToDelete, setTransactionToDelete] = useState<Transaction | null>(null);
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
+
+  // On-Device Android NotificationListenerService state (Amazon + Outlook/Email Apps + UPI Apps)
+  const [notificationAccessGranted, setNotificationAccessGranted] = useState(true);
+  const [listenAmazonNotifs, setListenAmazonNotifs] = useState(true);
+  const [listenEmailAppNotifs, setListenEmailAppNotifs] = useState(true);
+  const [listenUpiAppNotifs, setListenUpiAppNotifs] = useState(true);
+  const [isScanningNotifs, setIsScanningNotifs] = useState(false);
+  const [pasteAlertSource, setPasteAlertSource] = useState<'EMAIL' | 'AMAZON'>('AMAZON');
+  const [lastNotifScanSummary, setLastNotifScanSummary] = useState<{
+    imported: number;
+    duplicates: number;
+    scannedAt: string;
+  } | null>(null);
 
   const now = new Date();
   const currentYearStr = now.getFullYear().toString();
@@ -991,6 +1032,271 @@ export default function App() {
     showToast(`✓ Safe SMS imported! Added ${type === 'DEBIT' ? '-' : '+'}₹${amt.toFixed(2)} for ${vendor}`);
   };
 
+  // App Notification / Email App preview validation & cross-channel deduplication check
+  const pasteEmailValidation = useMemo(() => {
+    if (!pasteEmailText.trim()) return null;
+    return validateSmsMessage(pasteEmailText, smsFilterConfig);
+  }, [pasteEmailText, smsFilterConfig]);
+
+  const pasteEmailDuplicateMatch = useMemo(() => {
+    if (!pasteEmailValidation?.isValid || !pasteEmailValidation.amount || !pasteEmailValidation.type) {
+      return null;
+    }
+    const amt = pasteEmailValidation.amount;
+    const type = pasteEmailValidation.type;
+    const refId = pasteEmailValidation.referenceId;
+    const nowTs = Date.now();
+
+    if (refId) {
+      const matchByRef = transactions.find((t) => t.referenceId === refId);
+      if (matchByRef) {
+        return {
+          txn: matchByRef,
+          message: `Matching Ref ID (#${refId}) already logged via ${matchByRef.paymentMode}. Duplicate will be skipped.`,
+        };
+      }
+    }
+
+    const matchByRaw = transactions.find((t) => t.rawSms && t.rawSms.trim() === pasteEmailText.trim());
+    if (matchByRaw) {
+      return {
+        txn: matchByRaw,
+        message: 'This exact notification alert was already imported.',
+      };
+    }
+
+    const matchTemporal = transactions.find(
+      (t) =>
+        t.type === type &&
+        Math.abs(t.amount - amt) < 0.01 &&
+        Math.abs(nowTs - t.timestamp) < 180_000
+    );
+    if (matchTemporal) {
+      return {
+        txn: matchTemporal,
+        message: `Identical ₹${amt.toFixed(2)} ${type.toLowerCase()} was recorded via ${matchTemporal.paymentMode} within 3 minutes. Submitting will merge & suppress duplicate.`,
+      };
+    }
+    return null;
+  }, [pasteEmailValidation, pasteEmailText, transactions]);
+
+  // Simulate Android NotificationListenerService scanning active status-bar notifications (Amazon + Outlook/Email App)
+  const handleScanActiveNotifications = () => {
+    if (!notificationAccessGranted) {
+      showToast('Enable Android Notification Access first to read Amazon & Email app notifications.');
+      return;
+    }
+    if (!listenAmazonNotifs && !listenEmailAppNotifs && !listenUpiAppNotifs) {
+      showToast('Enable at least one app source toggle (Amazon, Email Apps, or UPI Apps).');
+      return;
+    }
+
+    setIsScanningNotifs(true);
+    setTimeout(() => {
+      const nowTs = Date.now();
+      const simulatedShade: Array<{
+        source: 'AMAZON' | 'EMAIL' | 'UPI';
+        appLabel: string;
+        text: string;
+      }> = [];
+
+      if (listenAmazonNotifs) {
+        simulatedShade.push({
+          source: 'AMAZON',
+          appLabel: 'Amazon Pay',
+          text: 'Amazon Pay: You paid ₹60.00 to Chai Point using Amazon Pay UPI (you@apl) from HDFC A/c XX4012. UPI Ref: 512098761122.',
+        });
+      }
+      if (listenEmailAppNotifs) {
+        simulatedShade.push({
+          source: 'EMAIL',
+          appLabel: 'Outlook App',
+          text: 'Outlook - HDFC Bank: Rs. 1,280.00 debited from A/c XX4012 for Blinkit Groceries on 02-Dec-26. Ref: TXN7745123.',
+        });
+      }
+      if (listenUpiAppNotifs) {
+        simulatedShade.push({
+          source: 'UPI',
+          appLabel: 'Amazon Pay',
+          text: 'Amazon Pay UPI: Paid ₹140.00 to Sharma Kirana Store via Amazon Pay UPI. UPI Ref: 512098761188.',
+        });
+      }
+
+      let importedCount = 0;
+      let duplicateCount = 0;
+
+      setTransactions((prev) => {
+        const updated = [...prev];
+
+        for (const item of simulatedShade) {
+          const validation = validateSmsMessage(item.text, smsFilterConfig);
+          if (!validation.isValid || !validation.amount || !validation.type || !validation.vendor) {
+            continue;
+          }
+
+          const amt = validation.amount;
+          const type = validation.type;
+          const refId = validation.referenceId;
+
+          const dupRef = refId ? updated.find((t) => t.referenceId === refId) : undefined;
+          const dupExact = updated.find((t) => t.rawSms && t.rawSms.trim() === item.text.trim());
+          const dupTemporal = updated.find(
+            (t) =>
+              t.type === type &&
+              Math.abs(t.amount - amt) < 0.01 &&
+              Math.abs(nowTs - t.timestamp) < 180_000
+          );
+
+          if (dupRef || dupExact || dupTemporal) {
+            duplicateCount++;
+            if (dupTemporal && !dupTemporal.referenceId && refId) {
+              const idx = updated.findIndex((t) => t.id === dupTemporal.id);
+              if (idx >= 0) {
+                updated[idx] = {
+                  ...updated[idx],
+                  referenceId: refId,
+                  comment: `${updated[idx].comment || ''} (Ref: ${refId})`.trim(),
+                };
+              }
+            }
+            continue;
+          }
+
+          const lower = item.text.toLowerCase();
+          const isAmazonPay =
+            lower.includes('amazon pay') || lower.includes('amazonpay') || lower.includes('@apl');
+          const mode: Transaction['paymentMode'] =
+            item.source === 'EMAIL'
+              ? 'EMAIL'
+              : isAmazonPay || item.source === 'UPI'
+              ? 'UPI'
+              : 'NOTIFICATION';
+
+          updated.unshift({
+            id: `notif-${nowTs}-${importedCount}-${Math.random().toString(36).slice(2, 6)}`,
+            amount: amt,
+            type,
+            vendor: validation.vendor,
+            comment: `${item.appLabel} · ${type === 'DEBIT' ? 'Paid to' : 'Received from'} ${validation.vendor}${
+              refId ? ` (Ref: ${refId})` : ''
+            }`,
+            category: validation.category || (type === 'CREDIT' ? 'Salary & Income' : 'Other'),
+            paymentMode: mode,
+            accountDetails: validation.account || item.appLabel,
+            referenceId: refId,
+            rawSms: item.text,
+            timestamp: nowTs - importedCount * 1000,
+          });
+          importedCount++;
+        }
+
+        return updated.sort((a, b) => b.timestamp - a.timestamp);
+      });
+
+      setLastNotifScanSummary({
+        imported: importedCount,
+        duplicates: duplicateCount,
+        scannedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      });
+      setIsScanningNotifs(false);
+
+      showToast(
+        importedCount > 0
+          ? `Read ${importedCount} notification(s) from Amazon & Email apps (${duplicateCount} duplicate(s) suppressed).`
+          : `All active Amazon & Email notifications already recorded (${duplicateCount} duplicate(s) suppressed).`
+      );
+    }, 650);
+  };
+
+  // Parse and import pasted Amazon notification or Outlook/Email app alert
+  const handleParseAndAddEmail = () => {
+    if (!pasteEmailText.trim()) return;
+
+    const validation = validateSmsMessage(pasteEmailText, smsFilterConfig);
+    if (!validation.isValid) {
+      showToast(`Blocked: ${validation.reason}`);
+      return;
+    }
+
+    const amt = validation.amount!;
+    const type = validation.type!;
+    const vendor = validation.vendor!;
+    const refId = validation.referenceId;
+    const nowTs = Date.now();
+
+    if (refId && transactions.some((t) => t.referenceId === refId)) {
+      showToast(`Duplicate blocked: Ref ID ${refId} is already logged!`);
+      setShowPasteEmailDialog(false);
+      setPasteEmailText('');
+      return;
+    }
+
+    if (transactions.some((t) => t.rawSms && t.rawSms.trim() === pasteEmailText.trim())) {
+      showToast('Duplicate blocked: This notification alert was already imported.');
+      setShowPasteEmailDialog(false);
+      setPasteEmailText('');
+      return;
+    }
+
+    const recentDup = transactions.find(
+      (t) =>
+        t.type === type &&
+        Math.abs(t.amount - amt) < 0.01 &&
+        Math.abs(nowTs - t.timestamp) < 180_000
+    );
+
+    if (recentDup) {
+      if (!recentDup.referenceId && refId) {
+        setTransactions((prev) =>
+          prev.map((t) =>
+            t.id === recentDup.id
+              ? {
+                  ...t,
+                  referenceId: refId,
+                  comment: `${t.comment || ''} (Ref: ${refId})`.trim(),
+                }
+              : t
+          )
+        );
+        showToast(`Cross-channel merge: Enriched existing ${recentDup.paymentMode} entry with Ref ${refId}!`);
+      } else {
+        showToast(`Duplicate suppressed: Identical ₹${amt.toFixed(2)} ${type.toLowerCase()} already logged via ${recentDup.paymentMode}.`);
+      }
+      setShowPasteEmailDialog(false);
+      setPasteEmailText('');
+      return;
+    }
+
+    const lower = pasteEmailText.toLowerCase();
+    const isAmazonPay =
+      lower.includes('amazon pay') || lower.includes('amazonpay') || lower.includes('@apl');
+    const resolvedMode: Transaction['paymentMode'] =
+      pasteAlertSource === 'EMAIL' ? 'EMAIL' : isAmazonPay ? 'UPI' : 'NOTIFICATION';
+    const sourceLabel =
+      pasteAlertSource === 'EMAIL' ? 'Outlook App' : isAmazonPay ? 'Amazon Pay UPI' : 'Amazon Notif';
+
+    const newTxn: Transaction = {
+      id: `notif-${Date.now()}`,
+      amount: amt,
+      type,
+      vendor,
+      comment: `${sourceLabel} · ${type === 'DEBIT' ? 'Paid to' : 'Received from'} ${vendor}${
+        refId ? ` (Ref: ${refId})` : ''
+      }`,
+      category: validation.category || (type === 'CREDIT' ? 'Salary & Income' : 'Other'),
+      paymentMode: resolvedMode,
+      accountDetails: validation.account || sourceLabel,
+      referenceId: refId,
+      rawSms: pasteEmailText,
+      timestamp: nowTs,
+    };
+
+    setTransactions((prev) => [newTxn, ...prev]);
+    setShowPasteEmailDialog(false);
+    setPasteEmailText('');
+    showToast(`✓ ${sourceLabel} imported! Added ${type === 'DEBIT' ? '-' : '+'}₹${amt.toFixed(2)} for ${vendor}`);
+  };
+
   const handleSaveManual = () => {
     const amt = parseFloat(addAmount);
     if (isNaN(amt) || amt <= 0) return;
@@ -1045,10 +1351,25 @@ export default function App() {
               className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase ${
                 txn.paymentMode === 'CASH'
                   ? 'bg-[#78350F] text-[#FDE68A]'
+                  : txn.paymentMode === 'EMAIL'
+                  ? 'bg-indigo-950 text-indigo-300 border border-indigo-800/70'
+                  : txn.paymentMode === 'NOTIFICATION' ||
+                    (txn.paymentMode === 'UPI' &&
+                      (txn.accountDetails?.toLowerCase().includes('amazon') ||
+                        txn.comment?.toLowerCase().includes('amazon pay')))
+                  ? 'bg-purple-950 text-purple-300 border border-purple-800/70'
                   : 'bg-[#0C4A6E] text-[#BAE6FD]'
               }`}
             >
-              {txn.paymentMode}
+              {txn.paymentMode === 'EMAIL'
+                ? 'EMAIL APP'
+                : txn.paymentMode === 'NOTIFICATION'
+                ? 'AMAZON'
+                : txn.paymentMode === 'UPI' &&
+                  (txn.accountDetails?.toLowerCase().includes('amazon') ||
+                    txn.comment?.toLowerCase().includes('amazon pay'))
+                ? 'AMAZON UPI'
+                : txn.paymentMode}
             </span>
           </div>
 
@@ -1894,7 +2215,124 @@ export default function App() {
           {/* TAB 3: SMS SYNC CENTER & PATTERN CONFIGURATION */}
           {activeTab === 'sms' && (
             <div className="space-y-3.5 pb-20 animate-in fade-in duration-150">
-              {/* Header Status Card */}
+              {/* CARD 1: ANDROID APP NOTIFICATION READER (AMAZON + OUTLOOK / EMAIL APPS) */}
+              <div className="rounded-2xl bg-[#111827] border border-indigo-900/70 p-4 space-y-3 shadow-lg">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center shrink-0">
+                      <Bell className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-white">Android App Notification Reader</h3>
+                      <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300 mt-0.5">
+                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                        <span>On-Device NotificationListenerService · Read-Only</span>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotificationAccessGranted(!notificationAccessGranted);
+                      showToast(
+                        !notificationAccessGranted
+                          ? 'Android Notification Access enabled (100% Read-Only).'
+                          : 'Android Notification Access paused.'
+                      );
+                    }}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-all ${
+                      notificationAccessGranted
+                        ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                        : 'bg-amber-950/70 border-amber-700 text-amber-300'
+                    }`}
+                  >
+                    {notificationAccessGranted ? 'Active' : 'Enable'}
+                  </button>
+                </div>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Directly reads incoming Android notifications from <span className="text-purple-300 font-semibold">Amazon / Amazon Pay</span> and your installed <span className="text-indigo-300 font-semibold">Email apps (Outlook, Samsung Email, Gmail)</span> on your phone—no web login or cloud API needed.
+                </p>
+
+                {/* Monitored App Toggles */}
+                <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                  <label className="flex items-center justify-between p-2 rounded-xl bg-[#1E293B]/60 border border-slate-800 cursor-pointer">
+                    <div className="pr-2">
+                      <div className="text-xs font-semibold text-white">Amazon & Amazon Pay App</div>
+                      <div className="text-[10px] text-slate-400">Small UPI spends logged under UPI by actual merchant</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={listenAmazonNotifs}
+                      onChange={(e) => setListenAmazonNotifs(e.target.checked)}
+                      className="w-4 h-4 accent-purple-500 rounded cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between p-2 rounded-xl bg-[#1E293B]/60 border border-slate-800 cursor-pointer">
+                    <div className="pr-2">
+                      <div className="text-xs font-semibold text-white">Outlook & Email Apps</div>
+                      <div className="text-[10px] text-slate-400">Microsoft Outlook, Samsung Email, Gmail, Yahoo Mail</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={listenEmailAppNotifs}
+                      onChange={(e) => setListenEmailAppNotifs(e.target.checked)}
+                      className="w-4 h-4 accent-indigo-500 rounded cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between p-2 rounded-xl bg-[#1E293B]/60 border border-slate-800 cursor-pointer">
+                    <div className="pr-2">
+                      <div className="text-xs font-semibold text-white">UPI Payment Apps</div>
+                      <div className="text-[10px] text-slate-400">GPay, PhonePe, Paytm, CRED, BHIM alerts</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={listenUpiAppNotifs}
+                      onChange={(e) => setListenUpiAppNotifs(e.target.checked)}
+                      className="w-4 h-4 accent-sky-500 rounded cursor-pointer"
+                    />
+                  </label>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-emerald-950/35 border border-emerald-800/50 text-[11px] text-emerald-200 flex items-start gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span className="leading-snug">
+                    <strong>100% Read-Only:</strong> Never dismisses, clears, or deletes any notification, email, or SMS. Cross-channel deduplication prevents duplicates if both SMS and app alerts arrive.
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={handleScanActiveNotifications}
+                    disabled={isScanningNotifs}
+                    className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-md flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isScanningNotifs ? 'animate-spin' : ''}`} />
+                    <span>{isScanningNotifs ? 'Reading Shade...' : 'Scan Active Notifications'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowPasteEmailDialog(true)}
+                    className="px-3 py-2 bg-[#1E293B] hover:bg-slate-800 text-purple-300 border border-purple-800/60 rounded-xl text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>Test Alert</span>
+                  </button>
+                </div>
+
+                {lastNotifScanSummary && (
+                  <div className="p-2 rounded-xl bg-[#090D16] border border-slate-800 text-[10px] text-slate-300 text-center">
+                    Last shade scan ({lastNotifScanSummary.scannedAt}): <strong className="text-emerald-400">{lastNotifScanSummary.imported}</strong> logged ·{' '}
+                    <strong className="text-amber-300">{lastNotifScanSummary.duplicates}</strong> duplicate(s) suppressed
+                  </div>
+                )}
+              </div>
+
+              {/* CARD 2: SAMSUNG AUTO-SMS RECEIVER */}
               <div className="rounded-2xl bg-[#111827] border border-slate-800 p-4 text-center space-y-2.5 shadow-lg">
                 <div className="w-12 h-12 rounded-2xl bg-sky-500/10 text-[#38BDF8] flex items-center justify-center mx-auto">
                   <MessageSquare className="w-6 h-6" />
@@ -1908,7 +2346,7 @@ export default function App() {
                 </div>
 
                 <p className="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
-                  Native Android BroadcastReceiver listens for bank debits & credits in the background. False expenses (OTPs, bill dues, loan ads) are automatically blocked.
+                  Native Android BroadcastReceiver listens for bank debits & credits in the background. Small Amazon Pay UPI payments are classified under UPI, not Amazon Shopping.
                 </p>
 
                 <div className="pt-2 flex items-center justify-center gap-2">
@@ -2507,15 +2945,15 @@ export default function App() {
             <span className="text-[10px] font-bold">Analytics</span>
           </button>
 
-          {/* 3. SMS Sync */}
+          {/* 3. Auto Sync (SMS + Outlook) */}
           <button
             onClick={() => setActiveTab('sms')}
             className={`flex flex-col items-center justify-center gap-1 flex-1 py-1 transition-colors ${
               activeTab === 'sms' ? 'text-[#38BDF8]' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            <MessageSquare className="w-4 h-4" />
-            <span className="text-[10px] font-bold">SMS Sync</span>
+            <Mail className="w-4 h-4" />
+            <span className="text-[10px] font-bold">Auto Sync</span>
           </button>
 
           {/* 4. Settings */}
@@ -2727,6 +3165,142 @@ export default function App() {
                   }`}
                 >
                   {pasteSmsDuplicateMatch ? 'Auto-Merge & Suppress Duplicate' : 'Parse & Add to Ledger'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Test / Paste App Notification Dialog (Amazon Pay & Outlook/Email Apps) */}
+        {showPasteEmailDialog && (
+          <div className="absolute inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            <div className="w-full bg-[#111827] border border-indigo-900/70 rounded-2xl p-5 space-y-3.5 shadow-2xl animate-in zoom-in-95 duration-150">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-indigo-400" />
+                  <h3 className="text-sm font-bold text-white">Test Amazon / Email App Alert</h3>
+                </div>
+                <button onClick={() => setShowPasteEmailDialog(false)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                Test how SpendTracker&apos;s Android <code className="text-indigo-300">NotificationListenerService</code> parses incoming Amazon Pay or Outlook / Email app notifications.
+              </p>
+
+              <div className="flex items-center gap-1.5 bg-[#1E293B] p-1 rounded-xl text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setPasteAlertSource('AMAZON')}
+                  className={`flex-1 py-1.5 rounded-lg transition-all ${
+                    pasteAlertSource === 'AMAZON' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Amazon / Pay Notif
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPasteAlertSource('EMAIL')}
+                  className={`flex-1 py-1.5 rounded-lg transition-all ${
+                    pasteAlertSource === 'EMAIL' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Outlook / Email App
+                </button>
+              </div>
+
+              <textarea
+                value={pasteEmailText}
+                onChange={(e) => setPasteEmailText(e.target.value)}
+                placeholder="Paste Amazon Pay notification or Outlook email notification text..."
+                className="w-full h-24 bg-[#1E293B] border border-slate-700 rounded-xl p-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 resize-none font-mono"
+              />
+
+              <div className="flex items-center gap-1.5 overflow-x-auto text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPasteAlertSource('AMAZON');
+                    setPasteEmailText(
+                      'Amazon Pay: You paid ₹65.00 to Chai Point using Amazon Pay UPI (you@apl) from HDFC A/c XX4012. UPI Ref: 431298761234.'
+                    );
+                  }}
+                  className="px-2 py-1 bg-slate-800 rounded hover:bg-slate-700 text-purple-300 shrink-0"
+                >
+                  + Amazon Pay UPI Notif
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPasteAlertSource('EMAIL');
+                    setPasteEmailText(
+                      'Outlook - HDFC Bank: Rs. 1,850.00 spent on HDFC Card ending 4921 at Blinkit Groceries on 02-Dec-26. Ref: TXN9823412.'
+                    );
+                  }}
+                  className="px-2 py-1 bg-slate-800 rounded hover:bg-slate-700 text-indigo-300 shrink-0"
+                >
+                  + Outlook Bank Email
+                </button>
+              </div>
+
+              {pasteEmailText.trim() && pasteEmailValidation && (
+                <div
+                  className={`p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
+                    pasteEmailValidation.isValid
+                      ? 'bg-emerald-950/40 border-emerald-700/80 text-emerald-300'
+                      : 'bg-rose-950/40 border-rose-700/80 text-rose-300'
+                  }`}
+                >
+                  {pasteEmailValidation.isValid ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-0.5">
+                    <div className="font-bold">
+                      {pasteEmailValidation.isValid
+                        ? `✓ Verified ${pasteEmailValidation.type}: ₹${pasteEmailValidation.amount?.toFixed(2)} · ${pasteEmailValidation.vendor} (${pasteEmailValidation.category})`
+                        : '✗ Blocked by Pattern Filter'}
+                    </div>
+                    <div className="text-[11px] opacity-90 leading-tight">
+                      {pasteEmailValidation.reason}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {pasteEmailText.trim() && pasteEmailValidation?.isValid && pasteEmailDuplicateMatch && (
+                <div className="p-2.5 rounded-xl border border-amber-600/70 bg-amber-950/40 text-amber-200 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-amber-300">Cross-Channel Duplicate Detected</div>
+                    <div className="text-[11px] opacity-90 leading-tight">
+                      {pasteEmailDuplicateMatch.message}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPasteEmailDialog(false)}
+                  className="px-3 py-1.5 text-xs text-slate-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleParseAndAddEmail}
+                  disabled={!pasteEmailText.trim() || !pasteEmailValidation?.isValid}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold shadow-md transition-all ${
+                    pasteEmailDuplicateMatch
+                      ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                      : 'bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 disabled:cursor-not-allowed'
+                  }`}
+                >
+                  {pasteEmailDuplicateMatch ? 'Merge & Suppress Duplicate' : 'Parse & Add Alert'}
                 </button>
               </div>
             </div>

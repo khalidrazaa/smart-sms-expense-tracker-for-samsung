@@ -31,7 +31,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Background SMS Receiver: Intercepts bank SMS alerts automatically -->
+        <!-- Background SMS Receiver: Intercepts bank SMS alerts automatically (Read-Only) -->
         <receiver
             android:name=".receiver.SmsReceiver"
             android:exported="true"
@@ -40,6 +40,17 @@
                 <action android:name="android.provider.Telephony.SMS_RECEIVED" />
             </intent-filter>
         </receiver>
+
+        <!-- Background Notification Reader: Reads Amazon, Outlook & Email app notifications (100% Read-Only) -->
+        <service
+            android:name=".receiver.TransactionNotificationListener"
+            android:label="SpendTracker Notification Reader"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
     </application>
 

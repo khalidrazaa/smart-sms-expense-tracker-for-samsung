@@ -24,11 +24,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.samsung.spendtracker.data.*
+import com.samsung.spendtracker.receiver.TransactionNotificationListener
 import com.samsung.spendtracker.ui.FinancialUiState
 import com.samsung.spendtracker.ui.SpendTrackerViewModel
 import kotlinx.coroutines.launch
@@ -75,6 +79,25 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
         )
     }
 
+    var hasNotificationAccess by remember {
+        mutableStateOf(TransactionNotificationListener.isEnabled(context))
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationAccess = TransactionNotificationListener.isEnabled(context)
+                hasSmsPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECEIVE_SMS
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
@@ -94,7 +117,9 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
 
     var showAddDialog by remember { mutableStateOf(false) }
     var showPasteSmsDialog by remember { mutableStateOf(false) }
+    var showPasteEmailDialog by remember { mutableStateOf(false) }
     var isScanning by remember { mutableStateOf(false) }
+    var isScanningNotifications by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
@@ -131,10 +156,16 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                                 )
                             }
                         }
+                        val statusText = when {
+                            hasSmsPermission && hasNotificationAccess -> "SMS + Amazon & Email Notif Reader Active"
+                            hasSmsPermission -> "SMS Active · Grant Notification Access for Email/Amazon"
+                            hasNotificationAccess -> "App Notification Reader Active · SMS Needed"
+                            else -> "SMS & Notification Access Needed"
+                        }
                         Text(
-                            text = if (hasSmsPermission) "Auto SMS Reader Active" else "SMS Permission Needed",
+                            text = statusText,
                             fontSize = 11.sp,
-                            color = if (hasSmsPermission) Color(0xFF10B981) else Color(0xFFF43F5E)
+                            color = if (hasSmsPermission && hasNotificationAccess) Color(0xFF10B981) else Color(0xFFFBBF24)
                         )
                     }
                 },
@@ -224,8 +255,8 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                     )
                 )
                 NavigationBarItem(
-                    icon = { Icon(Icons.Default.Sms, contentDescription = "SMS Sync") },
-                    label = { Text("SMS Sync", fontSize = 10.sp, fontWeight = FontWeight.Bold) },
+                    icon = { Icon(Icons.Default.Sms, contentDescription = "Auto Sync") },
+                    label = { Text("Auto Sync", fontSize = 10.sp, fontWeight = FontWeight.Bold) },
                     selected = currentTab == AppTab.SMS_SYNC,
                     onClick = { currentTab = AppTab.SMS_SYNC },
                     colors = NavigationBarItemDefaults.colors(
@@ -276,8 +307,12 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                     LedgerView(
                         transactions = uiState.transactions,
                         hasSmsPermission = hasSmsPermission,
+                        hasNotificationAccess = hasNotificationAccess,
                         onGrantPermission = {
                             permissionLauncher.launch(arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS))
+                        },
+                        onGrantNotificationAccess = {
+                            TransactionNotificationListener.openNotificationAccessSettings(context)
                         },
                         onDeleteTransaction = { viewModel.deleteTransaction(it) }
                     )
@@ -288,9 +323,14 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                 AppTab.SMS_SYNC -> {
                     SmsSyncScreen(
                         hasPermission = hasSmsPermission,
+                        hasNotificationAccess = hasNotificationAccess,
                         isScanning = isScanning,
+                        isScanningNotifications = isScanningNotifications,
                         onGrantPermission = {
                             permissionLauncher.launch(arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS))
+                        },
+                        onGrantNotificationAccess = {
+                            TransactionNotificationListener.openNotificationAccessSettings(context)
                         },
                         onScanInbox = {
                             isScanning = true
@@ -307,7 +347,29 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                                 }
                             }
                         },
-                        onPasteSms = { showPasteSmsDialog = true }
+                        onScanNotifications = {
+                            if (!hasNotificationAccess) {
+                                TransactionNotificationListener.openNotificationAccessSettings(context)
+                            } else {
+                                isScanningNotifications = true
+                                viewModel.scanActiveNotifications(context) { added, dups, error ->
+                                    isScanningNotifications = false
+                                    coroutineScope.launch {
+                                        if (error != null) {
+                                            snackbarHostState.showSnackbar(error)
+                                        } else if (added > 0) {
+                                            val dupInfo = if (dups > 0) " ($dups duplicate(s) merged)" else ""
+                                            snackbarHostState.showSnackbar("Imported $added Amazon/Email notification transaction(s)$dupInfo!")
+                                        } else {
+                                            val dupInfo = if (dups > 0) " ($dups duplicate(s) suppressed)" else ""
+                                            snackbarHostState.showSnackbar("No new transaction notifications in status bar$dupInfo.")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onPasteSms = { showPasteSmsDialog = true },
+                        onPasteEmail = { showPasteEmailDialog = true }
                     )
                 }
                 AppTab.SETTINGS -> {
@@ -354,6 +416,24 @@ fun MainScreen(viewModel: SpendTrackerViewModel) {
                     }
                 }
                 showPasteSmsDialog = false
+            }
+        )
+    }
+
+    if (showPasteEmailDialog) {
+        PasteEmailDialog(
+            onDismiss = { showPasteEmailDialog = false },
+            onParse = { text, mode ->
+                viewModel.parseAndAddNotification(text, mode) { success, msg ->
+                    coroutineScope.launch {
+                        if (success) {
+                            snackbarHostState.showSnackbar(msg ?: "Notification alert parsed and added successfully!")
+                        } else {
+                            snackbarHostState.showSnackbar(msg ?: "Could not detect bank, Email, or Amazon Pay transaction.")
+                        }
+                    }
+                }
+                showPasteEmailDialog = false
             }
         )
     }
@@ -656,15 +736,38 @@ fun TransactionRow(txn: TransactionEntity, onDelete: () -> Unit) {
                         color = Color.White
                     )
                     Spacer(modifier = Modifier.width(6.dp))
+                    val isAmazonNotif = (txn.accountDetails?.contains("amazon", ignoreCase = true) == true ||
+                        txn.comment?.contains("amazon pay", ignoreCase = true) == true)
+                    val badgeBg = when (txn.paymentMode) {
+                        PaymentMode.CASH -> Color(0xFF78350F)
+                        PaymentMode.EMAIL -> Color(0xFF312E81)
+                        PaymentMode.NOTIFICATION -> Color(0xFF581C87)
+                        PaymentMode.UPI -> if (isAmazonNotif) Color(0xFF581C87) else Color(0xFF0C4A6E)
+                        else -> Color(0xFF0C4A6E)
+                    }
+                    val badgeText = when (txn.paymentMode) {
+                        PaymentMode.CASH -> "CASH"
+                        PaymentMode.EMAIL -> "EMAIL APP"
+                        PaymentMode.NOTIFICATION -> if (isAmazonNotif) "AMAZON" else "APP NOTIF"
+                        PaymentMode.UPI -> if (isAmazonNotif) "AMAZON UPI" else "UPI"
+                        else -> "SMS"
+                    }
+                    val badgeColor = when (txn.paymentMode) {
+                        PaymentMode.CASH -> Color(0xFFFDE68A)
+                        PaymentMode.EMAIL -> Color(0xFFC7D2FE)
+                        PaymentMode.NOTIFICATION -> Color(0xFFE9D5FF)
+                        PaymentMode.UPI -> if (isAmazonNotif) Color(0xFFE9D5FF) else Color(0xFFBAE6FD)
+                        else -> Color(0xFFBAE6FD)
+                    }
                     Surface(
-                        color = if (txn.paymentMode == PaymentMode.CASH) Color(0xFF78350F) else Color(0xFF0C4A6E),
+                        color = badgeBg,
                         shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
-                            text = if (txn.paymentMode == PaymentMode.CASH) "CASH" else "SMS",
+                            text = badgeText,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (txn.paymentMode == PaymentMode.CASH) Color(0xFFFDE68A) else Color(0xFFBAE6FD),
+                            color = badgeColor,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
                     }
@@ -923,10 +1026,133 @@ fun PasteSmsDialog(
 }
 
 @Composable
+fun PasteEmailDialog(
+    onDismiss: () -> Unit,
+    onParse: (String, PaymentMode) -> Unit
+) {
+    var alertText by remember { mutableStateOf("") }
+    var selectedMode by remember { mutableStateOf(PaymentMode.EMAIL) }
+    val validation = remember(alertText, selectedMode) {
+        if (alertText.isBlank()) null
+        else com.samsung.spendtracker.receiver.SmsParser.validateAndParse(
+            smsBody = alertText,
+            sourceMode = selectedMode
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Test / Paste App Notification", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Paste any Amazon Pay notification or Outlook/Email app alert to test parsing and import directly into your ledger.",
+                    fontSize = 12.sp,
+                    color = Color(0xFF94A3B8)
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = {
+                            selectedMode = PaymentMode.UPI
+                            alertText = "Amazon Pay: You paid Rs. 60.00 to Chai Point using Amazon Pay UPI (you@apl) from HDFC A/c XX4012. UPI Ref: 432198765432."
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) {
+                        Text("+ Amazon Pay Notif", fontSize = 11.sp, color = Color(0xFFC084FC))
+                    }
+                    TextButton(
+                        onClick = {
+                            selectedMode = PaymentMode.EMAIL
+                            alertText = "Outlook - HDFC Bank: Rs. 1,450.00 debited from A/c XX4012 for Blinkit Groceries on 02-Dec-26. Ref: TXN882341."
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) {
+                        Text("+ Outlook Email Notif", fontSize = 11.sp, color = Color(0xFF818CF8))
+                    }
+                }
+
+                OutlinedTextField(
+                    value = alertText,
+                    onValueChange = { alertText = it },
+                    label = { Text("Notification / Email Alert Text") },
+                    placeholder = { Text("Paste Amazon Pay or Outlook / Email app alert text...") },
+                    modifier = Modifier.fillMaxWidth().height(120.dp),
+                    maxLines = 5
+                )
+
+                if (validation != null) {
+                    if (validation.isValid) {
+                        Surface(
+                            color = Color(0xFF064E3B),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Verified ${validation.detectedType}: ₹${String.format(Locale.getDefault(), "%,.2f", validation.detectedAmount ?: 0.0)} (${validation.entity?.vendor} · ${validation.entity?.category})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFA7F3D0)
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            color = Color(0xFF4C0519),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = validation.reason,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFFECDD3)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (alertText.isNotBlank() && validation?.isValid == true) {
+                        onParse(alertText.trim(), selectedMode)
+                    }
+                },
+                enabled = alertText.isNotBlank() && validation?.isValid == true,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F46E5))
+            ) {
+                Text("Parse & Import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
 fun LedgerView(
     transactions: List<TransactionEntity>,
     hasSmsPermission: Boolean,
+    hasNotificationAccess: Boolean,
     onGrantPermission: () -> Unit,
+    onGrantNotificationAccess: () -> Unit,
     onDeleteTransaction: (TransactionEntity) -> Unit
 ) {
     Column(
@@ -936,7 +1162,7 @@ fun LedgerView(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
             ) {
                 Row(
                     modifier = Modifier.padding(12.dp),
@@ -945,13 +1171,38 @@ fun LedgerView(
                     Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFCA5A5))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Grant SMS permission to automatically track your bank transactions.",
+                        text = "Grant SMS permission to automatically track bank SMS transactions.",
                         fontSize = 12.sp,
                         color = Color(0xFFFCA5A5),
                         modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = onGrantPermission) {
                         Text("Grant", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        if (!hasNotificationAccess) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1B4B)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Notifications, contentDescription = null, tint = Color(0xFFA5B4FC))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Enable Notification Access so SpendTracker can read Amazon Pay & Outlook/Email app alerts (100% read-only).",
+                        fontSize = 12.sp,
+                        color = Color(0xFFC7D2FE),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onGrantNotificationAccess) {
+                        Text("Enable", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1127,8 +1378,9 @@ enum class ChannelFilter { ALL, UPI, CASH, ECOMMERCE }
 fun getTransactionChannel(txn: TransactionEntity): ChannelFilter {
     if (txn.paymentMode == PaymentMode.CASH) return ChannelFilter.CASH
     val text = "${txn.vendor} ${txn.comment ?: ""} ${txn.accountDetails ?: ""} ${txn.rawSms ?: ""}".lowercase()
+    // Check Amazon Pay UPI BEFORE generic "amazon" E-Commerce so small Amazon Pay UPI spends count as UPI
     if (txn.paymentMode == PaymentMode.UPI || txn.referenceId?.contains("upi", ignoreCase = true) == true ||
-        listOf("upi", "vpa", "gpay", "phonepe", "paytm", "cred").any { text.contains(it) }) {
+        listOf("amazon pay", "amazonpay", "amzn pay", "@apl", "upi", "vpa", "gpay", "phonepe", "paytm", "cred").any { text.contains(it) }) {
         return ChannelFilter.UPI
     }
     if (txn.paymentMode == PaymentMode.CARD ||
@@ -1628,11 +1880,22 @@ data class CategoryAnalyticsItem(
 @Composable
 fun SmsSyncScreen(
     hasPermission: Boolean,
+    hasNotificationAccess: Boolean,
     isScanning: Boolean,
+    isScanningNotifications: Boolean,
     onGrantPermission: () -> Unit,
+    onGrantNotificationAccess: () -> Unit,
     onScanInbox: () -> Unit,
-    onPasteSms: () -> Unit
+    onScanNotifications: () -> Unit,
+    onPasteSms: () -> Unit,
+    onPasteEmail: () -> Unit
 ) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(TransactionNotificationListener.PREFS_NAME, Context.MODE_PRIVATE) }
+    var listenAmazon by remember { mutableStateOf(prefs.getBoolean(TransactionNotificationListener.PREF_LISTEN_AMAZON, true)) }
+    var listenEmailApps by remember { mutableStateOf(prefs.getBoolean(TransactionNotificationListener.PREF_LISTEN_EMAIL_APPS, true)) }
+    var listenUpiApps by remember { mutableStateOf(prefs.getBoolean(TransactionNotificationListener.PREF_LISTEN_UPI_APPS, true)) }
+
     var showPatternSettings by remember { mutableStateOf(false) }
     var filterOtp by remember { mutableStateOf(com.samsung.spendtracker.receiver.SmsParser.activeConfig.filterOtp) }
     var filterBillDues by remember { mutableStateOf(com.samsung.spendtracker.receiver.SmsParser.activeConfig.filterBillDues) }
@@ -1679,11 +1942,210 @@ fun SmsSyncScreen(
     ) {
         item {
             Text(
-                text = "SMS Sync & Pattern Rules",
+                text = "Auto Sync (Notifications & SMS)",
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
                 color = Color.White
             )
+        }
+
+        // On-Device Android Notification Reader Card (Amazon Pay + Outlook / Email Apps)
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                color = Color(0xFF312E81),
+                                shape = CircleShape,
+                                modifier = Modifier.size(42.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.Notifications, contentDescription = null, tint = Color(0xFF818CF8), modifier = Modifier.size(22.dp))
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "App Notification Reader",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Amazon Pay · Outlook · Email Apps",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFA5B4FC)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = if (hasNotificationAccess) Color(0xFF064E3B) else Color(0xFF451A03),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = if (hasNotificationAccess) "Active" else "Off",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (hasNotificationAccess) Color(0xFF34D399) else Color(0xFFFBBF24),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "Reads notifications directly on your Android phone from Amazon / Amazon Pay and your installed Email apps (Outlook, Samsung Email, Gmail, Yahoo) whenever SMS doesn't arrive. No cloud login needed.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 17.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = Color(0xFF1E293B))
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // Toggle: Amazon / Amazon Pay Notifications
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Amazon & Amazon Pay App", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("Small UPI spends logged under UPI by real merchant", fontSize = 10.sp, color = Color(0xFF64748B))
+                        }
+                        Switch(
+                            checked = listenAmazon,
+                            onCheckedChange = {
+                                listenAmazon = it
+                                prefs.edit().putBoolean(TransactionNotificationListener.PREF_LISTEN_AMAZON, it).apply()
+                            }
+                        )
+                    }
+
+                    // Toggle: Outlook & Email Apps
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Outlook & Email Apps", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("Outlook, Samsung Email, Gmail, Yahoo Mail alerts", fontSize = 10.sp, color = Color(0xFF64748B))
+                        }
+                        Switch(
+                            checked = listenEmailApps,
+                            onCheckedChange = {
+                                listenEmailApps = it
+                                prefs.edit().putBoolean(TransactionNotificationListener.PREF_LISTEN_EMAIL_APPS, it).apply()
+                            }
+                        )
+                    }
+
+                    // Toggle: Other UPI Apps
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("UPI Payment Apps", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("GPay, PhonePe, Paytm, CRED, BHIM notifications", fontSize = 10.sp, color = Color(0xFF64748B))
+                        }
+                        Switch(
+                            checked = listenUpiApps,
+                            onCheckedChange = {
+                                listenUpiApps = it
+                                prefs.edit().putBoolean(TransactionNotificationListener.PREF_LISTEN_UPI_APPS, it).apply()
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Surface(
+                        color = Color(0xFF064E3B).copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "100% Read-Only & On-Device: Never dismisses, clears, or deletes any notification, email, or SMS. Cross-channel deduplication prevents duplicates if both SMS and app notifications arrive.",
+                                fontSize = 11.sp,
+                                color = Color(0xFFA7F3D0),
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    if (!hasNotificationAccess) {
+                        Button(
+                            onClick = onGrantNotificationAccess,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F46E5)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Notifications, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Grant Android Notification Access", fontSize = 12.sp)
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onScanNotifications,
+                            enabled = !isScanningNotifications,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F46E5)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isScanningNotifications) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Scanning...", fontSize = 11.sp)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Scan Shade", fontSize = 11.sp)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onPasteEmail,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC084FC)),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF6D28D9)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Test Alert", fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
         }
 
         // Auto-SMS Receiver Card

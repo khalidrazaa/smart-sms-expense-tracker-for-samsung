@@ -49,22 +49,33 @@ object SmsParser {
         "credit limit increased to"
     )
 
-    // Debit action verbs
+    // Debit action verbs (SMS + Amazon Pay + Email App Notifications)
     private val DEBIT_KEYWORDS = listOf(
-        "debited", "spent", "paid to", "paid at", "withdrawn", "transfer to", "transferred to",
-        "vpa debited", "sent to", "purchased", "payment of", "purchase of"
+        "debited", "auto-debited", "spent", "paid to", "paid at", "paid rs", "paid ₹", "paid inr",
+        "you paid", "amount paid", "successfully paid", "payment successful", "payment completed",
+        "money sent", "sent rs", "sent ₹", "sent inr", "sent to", "withdrawn", "transfer to",
+        "transferred to", "vpa debited", "purchased", "payment of", "purchase of", "charged",
+        "has been used for", "transaction of", "order confirmed"
     )
 
-    // Credit action verbs
+    // Credit action verbs (SMS + Amazon Pay + Email App Notifications)
     private val CREDIT_KEYWORDS = listOf(
-        "credited", "credited to", "deposited", "received from", "salary", "refund of",
-        "cashback credited", "reversal of"
+        "credited", "credited to", "credited with", "deposited", "deposited in",
+        "received from", "received a payment", "received rs", "received ₹", "money received",
+        "salary", "refund of", "refund processed", "cashback credited", "cashback received", "reversal of"
     )
+
+    private fun isAmazonPayUpi(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("amazon pay") || lower.contains("amazonpay") ||
+            lower.contains("amzn pay") || lower.contains("@apl")
+    }
 
     fun validateAndParse(
         smsBody: String,
         timestamp: Long = System.currentTimeMillis(),
-        config: SmsFilterConfig = activeConfig
+        config: SmsFilterConfig = activeConfig,
+        sourceMode: PaymentMode = PaymentMode.SMS
     ): SmsValidationResult {
         if (smsBody.isBlank() || smsBody.length < 12) {
             return SmsValidationResult(false, "Message too short to be a valid bank transaction.")
@@ -143,7 +154,9 @@ object SmsParser {
         val vendor = extractVendor(smsBody, type)
         val category = categorize(vendor, smsBody, type)
         val action = if (type == TransactionType.DEBIT) "Paid to" else "Received from"
-        val comment = "$action $vendor" + (if (referenceId != null) " (Ref: $referenceId)" else "")
+        val viaAmazonPay = isAmazonPayUpi(smsBody)
+        val channelHint = if (viaAmazonPay) " via Amazon Pay UPI" else ""
+        val comment = "$action $vendor$channelHint" + (if (referenceId != null) " (Ref: $referenceId)" else "")
 
         val entity = TransactionEntity(
             amount = amount,
@@ -151,8 +164,8 @@ object SmsParser {
             vendor = vendor,
             comment = comment,
             category = category,
-            paymentMode = PaymentMode.SMS,
-            accountDetails = account,
+            paymentMode = sourceMode,
+            accountDetails = account ?: if (viaAmazonPay) "Amazon Pay UPI" else null,
             referenceId = referenceId,
             rawSms = smsBody,
             timestamp = timestamp
@@ -168,8 +181,12 @@ object SmsParser {
         )
     }
 
-    fun parse(smsBody: String, timestamp: Long = System.currentTimeMillis()): TransactionEntity? {
-        val result = validateAndParse(smsBody, timestamp, activeConfig)
+    fun parse(
+        smsBody: String,
+        timestamp: Long = System.currentTimeMillis(),
+        sourceMode: PaymentMode = PaymentMode.SMS
+    ): TransactionEntity? {
+        val result = validateAndParse(smsBody, timestamp, activeConfig, sourceMode)
         return if (result.isValid) result.entity else null
     }
 
@@ -195,7 +212,10 @@ object SmsParser {
     }
 
     private fun containsBankIdentifier(text: String): Boolean {
-        val banks = listOf("HDFC", "SBI", "ICICI", "AXIS", "KOTAK", "PNB", "BOB", "CANARA", "UNION", "PAYTM", "GPAY", "PHONEPE", "CRED")
+        val banks = listOf(
+            "HDFC", "SBI", "ICICI", "AXIS", "KOTAK", "PNB", "BOB", "CANARA", "UNION",
+            "PAYTM", "GPAY", "PHONEPE", "CRED", "AMAZON PAY", "AMAZONPAY", "@APL"
+        )
         val upper = text.uppercase()
         return banks.any { upper.contains(it) }
     }
@@ -203,27 +223,36 @@ object SmsParser {
     private fun extractVendor(text: String, type: TransactionType): String {
         val clean = text.replace("\n", " ")
 
-        val atPattern = Pattern.compile("""(?:at|vdr|info|towards|for)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|card|dated|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
-        val atMatcher = atPattern.matcher(clean)
+        // For Amazon Pay UPI payments, prefer extracting the actual merchant/payee (e.g. "paid Rs.80 to Chai Point via Amazon Pay UPI")
+        val amazonPayClean = if (isAmazonPayUpi(clean)) {
+            clean.replace(Regex("""(?:using|via|through|with)\s+amazon\s*pay(?:\s*upi)?""", RegexOption.IGNORE_CASE), "")
+        } else {
+            clean
+        }
+
+        if (type == TransactionType.DEBIT) {
+            val toPattern = Pattern.compile("""(?:paid to|transfer to|transferred to|sent to|to)\s+([A-Za-z0-9&'\.\-@ ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|via|card|dated|from|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
+            val toMatcher = toPattern.matcher(amazonPayClean)
+            if (toMatcher.find()) {
+                val candidate = toMatcher.group(1)?.trim()
+                if (!candidate.isNullOrBlank() && candidate.length > 1 && !candidate.equals("amazon pay", ignoreCase = true)) {
+                    return candidate
+                }
+            }
+        }
+
+        val atPattern = Pattern.compile("""(?:at|vdr|info|towards|for)\s+([A-Za-z0-9&'\.\-@ ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|via|card|dated|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
+        val atMatcher = atPattern.matcher(amazonPayClean)
         if (atMatcher.find()) {
             val candidate = atMatcher.group(1)?.trim()
-            if (!candidate.isNullOrBlank() && candidate.length > 1) {
+            if (!candidate.isNullOrBlank() && candidate.length > 1 && !candidate.equals("amazon pay", ignoreCase = true)) {
                 return candidate
             }
         }
 
-        if (type == TransactionType.DEBIT) {
-            val toPattern = Pattern.compile("""(?:paid to|transfer to|transferred to|sent to|to)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|card|dated|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
-            val toMatcher = toPattern.matcher(clean)
-            if (toMatcher.find()) {
-                val candidate = toMatcher.group(1)?.trim()
-                if (!candidate.isNullOrBlank() && candidate.length > 1) {
-                    return candidate
-                }
-            }
-        } else {
-            val fromPattern = Pattern.compile("""(?:received from|deposited by|from|by)\s+([A-Za-z0-9&'\.\- ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|card|dated|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
-            val fromMatcher = fromPattern.matcher(clean)
+        if (type == TransactionType.CREDIT) {
+            val fromPattern = Pattern.compile("""(?:received from|deposited by|from|by)\s+([A-Za-z0-9&'\.\-@ ]+?)(?:\s+(?:on|ref|upi|avl|bal|using|via|card|dated|\.|\,|$))""", Pattern.CASE_INSENSITIVE)
+            val fromMatcher = fromPattern.matcher(amazonPayClean)
             if (fromMatcher.find()) {
                 val candidate = fromMatcher.group(1)?.trim()
                 if (!candidate.isNullOrBlank() && candidate.length > 1) {
@@ -234,6 +263,10 @@ object SmsParser {
 
         if (clean.contains("ATM", ignoreCase = true)) {
             return "ATM Cash Withdrawal"
+        }
+
+        if (isAmazonPayUpi(clean)) {
+            return "Amazon Pay UPI"
         }
 
         val bankPattern = Pattern.compile("""\b(HDFC|SBI|ICICI|AXIS|KOTAK|PNB|CHASE|CITI|AMEX)\b""", Pattern.CASE_INSENSITIVE)
@@ -256,7 +289,7 @@ object SmsParser {
     }
 
     private fun extractReference(text: String): String? {
-        val pattern = Pattern.compile("""(?:UPI\s*Ref|Ref|Txn\s*Id)(?:\s*no\.?)?\s*:?\s*([A-Za-z0-9]{6,16})""", Pattern.CASE_INSENSITIVE)
+        val pattern = Pattern.compile("""(?:UPI\s*Ref|Ref|UTR|Txn\s*Id)(?:\s*no\.?)?\s*:?\s*([A-Za-z0-9]{6,18})""", Pattern.CASE_INSENSITIVE)
         val matcher = pattern.matcher(text)
         if (matcher.find()) {
             return matcher.group(1)
@@ -265,16 +298,26 @@ object SmsParser {
     }
 
     private fun categorize(vendor: String, smsBody: String, type: TransactionType): String {
-        val lower = ("$vendor $smsBody").lowercase()
+        // Strip Amazon Pay UPI phrasing so small UPI payments are categorized by the actual merchant, not forced into Shopping
+        val rawCombined = "$vendor $smsBody".lowercase()
+        val lower = if (isAmazonPayUpi(rawCombined)) {
+            rawCombined
+                .replace(Regex("""amazon\s*pay(?:\s*upi)?"""), "")
+                .replace("amazonpay", "")
+                .replace("amzn pay", "")
+        } else {
+            rawCombined
+        }
+
         return when {
             type == TransactionType.CREDIT && (lower.contains("salary") || lower.contains("payroll") || lower.contains("stipend")) -> "Salary & Income"
-            listOf("swiggy", "zomato", "mcdonald", "starbucks", "domino", "pizza", "kfc", "burger", "cafe", "restaurant", "food", "dining", "eatery", "bakery", "tea", "coffee").any { lower.contains(it) } -> "Food & Dining"
-            listOf("supermarket", "grocery", "groceries", "mart", "dmart", "bigbasket", "blinkit", "zepto", "instamart", "kirana", "provisions", "vegetables", "fruits", "milk").any { lower.contains(it) } -> "Groceries"
+            listOf("swiggy", "zomato", "mcdonald", "starbucks", "domino", "pizza", "kfc", "burger", "cafe", "restaurant", "food", "dining", "eatery", "bakery", "tea", "chai", "coffee", "snacks", "juice", "sweet").any { lower.contains(it) } -> "Food & Dining"
+            listOf("supermarket", "grocery", "groceries", "mart", "dmart", "bigbasket", "blinkit", "zepto", "instamart", "kirana", "provisions", "vegetables", "fruits", "milk", "dairy").any { lower.contains(it) } -> "Groceries"
             listOf("amazon", "flipkart", "myntra", "ajio", "meesho", "nykaa", "zara", "h&m", "retail", "clothing", "shopping", "store").any { lower.contains(it) } -> "Shopping"
-            listOf("uber", "ola", "rapido", "metro", "fuel", "petrol", "diesel", "shell", "hpcl", "iocl", "bpcl", "toll", "fastag", "parking").any { lower.contains(it) } -> "Transport"
+            listOf("uber", "ola", "rapido", "auto", "metro", "fuel", "petrol", "diesel", "shell", "hpcl", "iocl", "bpcl", "toll", "fastag", "parking").any { lower.contains(it) } -> "Transport"
             listOf("bescom", "electricity", "water", "gas", "bill", "recharge", "airtel", "jio", "vi", "wifi", "broadband", "dth").any { lower.contains(it) } -> "Bills & Utilities"
             listOf("netflix", "spotify", "hotstar", "prime video", "cinema", "movie", "pvr", "inox", "bookmyshow").any { lower.contains(it) } -> "Entertainment"
-            listOf("pharmacy", "apollo", "medplus", "1mg", "pharmeasy", "hospital", "clinic", "doctor", "lab").any { lower.contains(it) } -> "Health & Medical"
+            listOf("pharmacy", "medical", "apollo", "medplus", "1mg", "pharmeasy", "hospital", "clinic", "doctor", "lab").any { lower.contains(it) } -> "Health & Medical"
             listOf("atm", "cash wdl", "cash withdrawal").any { lower.contains(it) } -> "Cash & ATM"
             type == TransactionType.CREDIT -> "Salary & Income"
             else -> "Other"

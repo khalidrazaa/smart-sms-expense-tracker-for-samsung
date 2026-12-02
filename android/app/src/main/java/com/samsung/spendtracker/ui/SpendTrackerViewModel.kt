@@ -165,6 +165,60 @@ class SpendTrackerViewModel(
         }
     }
 
+    fun parseAndAddNotification(
+        rawText: String,
+        sourceMode: PaymentMode = PaymentMode.EMAIL,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val parsed = com.samsung.spendtracker.receiver.SmsParser.parse(
+                smsBody = rawText,
+                timestamp = System.currentTimeMillis(),
+                sourceMode = sourceMode
+            )
+            if (parsed != null) {
+                if (parsed.referenceId != null && dao.countByReferenceId(parsed.referenceId) > 0) {
+                    onResult(false, "Duplicate Ref ID detected: already logged via SMS, Amazon, or Email app.")
+                    return@launch
+                }
+                if (dao.countByRawSms(rawText) > 0) {
+                    onResult(false, "Exact duplicate notification alert already recorded.")
+                    return@launch
+                }
+                val recentDup = dao.findRecentDuplicate(
+                    type = parsed.type,
+                    amount = parsed.amount,
+                    timestamp = parsed.timestamp,
+                    windowMs = 180_000L
+                )
+                if (recentDup != null) {
+                    if (recentDup.referenceId == null && parsed.referenceId != null) {
+                        dao.updateTransaction(recentDup.copy(referenceId = parsed.referenceId))
+                        onResult(true, "Matched existing SMS/Notification alert within 3m (Ref ID enriched).")
+                    } else {
+                        onResult(false, "Duplicate suppressed: identical ${parsed.type.name} of ₹${parsed.amount} already logged within 3 minutes.")
+                    }
+                    return@launch
+                }
+
+                dao.insertTransaction(parsed)
+                onResult(true, "Notification alert parsed and added to ledger!")
+            } else {
+                onResult(false, "Text does not contain an eligible bank, Email, or Amazon Pay transaction.")
+            }
+        }
+    }
+
+    fun scanActiveNotifications(
+        context: android.content.Context,
+        onComplete: (addedCount: Int, duplicateCount: Int, errorMessage: String?) -> Unit
+    ) {
+        com.samsung.spendtracker.receiver.TransactionNotificationListener.scanActiveNotifications(
+            context = context,
+            onComplete = onComplete
+        )
+    }
+
     fun deleteTransaction(transaction: TransactionEntity) {
         viewModelScope.launch {
             dao.deleteTransaction(transaction)

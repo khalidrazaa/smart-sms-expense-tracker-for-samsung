@@ -10,6 +10,8 @@ enum class TransactionType {
 
 enum class PaymentMode {
     SMS,
+    EMAIL,
+    NOTIFICATION,
     CASH,
     CARD,
     UPI
